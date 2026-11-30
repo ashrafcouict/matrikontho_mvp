@@ -4,6 +4,18 @@ import streamlit as st
 
 from modules.secret_check import secret_status, test_gemini_key
 
+_ENGINE_LABELS = {
+    "groq": "Groq",
+    "gemini": "Gemini",
+    "elevenlabs": "ElevenLabs",
+    "whisper": "Whisper (লোকাল)",
+}
+_METHOD_LABELS = {
+    "gemini": "Gemini",
+    "groq": "Groq",
+    "keyword_fallback": "শুধু keyword (AI ছাড়া)",
+}
+
 
 def render_debug_sidebar() -> None:
     with st.sidebar:
@@ -12,7 +24,7 @@ def render_debug_sidebar() -> None:
         asr = st.session_state.get("asr_debug")
         if asr:
             engine = asr.get("engine")
-            label = {"gemini": "Gemini", "elevenlabs": "ElevenLabs", "whisper": "Whisper"}.get(engine, "কোনোটিই নয় (ব্যর্থ)")
+            label = _ENGINE_LABELS.get(engine, "কোনোটিই নয় (ব্যর্থ)")
             st.caption(f"অডিও → লেখা: **{label}**")
             with st.expander("অডিও ট্রান্সক্রিপশন (ASR)"):
                 st.json(asr)
@@ -22,6 +34,8 @@ def render_debug_sidebar() -> None:
             st.caption("বিশ্লেষণ করার পর এখানে কাঁচা ডেটা দেখা যাবে।")
             return
         if ext is not None:
+            method = ext.get("extraction_method", "unknown")
+            st.caption(f"লক্ষণ শনাক্তকরণ: **{_METHOD_LABELS.get(method, method)}**")
             with st.expander("লক্ষণ এক্সট্র্যাকশন (JSON)"):
                 st.json(ext)
         if result is not None:

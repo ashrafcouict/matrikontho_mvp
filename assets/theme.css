@@ -1,0 +1,142 @@
+/* মাতৃকণ্ঠ / Matrikontho — Theme, Animations & Voice Highlight */
+
+.stApp {
+  background: linear-gradient(160deg, #0b1320 0%, #0f1f24 55%, #0b1622 100%);
+  color: #f8fafc;
+}
+
+/* লোগো ও ব্র্যান্ড হেডার সেন্টারে রাখার স্টাইল */
+.mk-brand {
+  display: flex !important;
+  flex-direction: column;
+  align-items: center !important;
+  justify-content: center !important;
+  text-align: center !important;
+  width: 100%;
+  margin: 12px auto 18px auto !important;
+  gap: 8px;
+}
+
+.mk-brand svg,
+.mk-brand img {
+  display: block;
+  margin: 0 auto !important;
+  width: 104px !important;
+  height: 104px !important;
+  max-width: 104px !important;
+  max-height: 104px !important;
+  object-fit: contain;
+}
+
+.mk-brand-name {
+  text-align: center !important;
+  font-size: 1.45rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.mk-brand-tag {
+  text-align: center !important;
+  font-size: 0.92rem;
+  color: #cbd5e1;
+}
+
+@keyframes mkPulseRing {
+  0% {
+    box-shadow: 0 0 0 0 rgba(45, 212, 191, 0.45);
+    transform: scale(1);
+  }
+  70% {
+    box-shadow: 0 0 0 16px rgba(45, 212, 191, 0);
+    transform: scale(1.02);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(45, 212, 191, 0);
+    transform: scale(1);
+  }
+}
+
+@keyframes mkWaveBounce {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.mk-voice-stage {
+  background: linear-gradient(180deg, #132a33 0%, #0f1f29 100%);
+  border: 2px solid #2dd4bf;
+  border-radius: 22px;
+  padding: 20px 22px;
+  margin: 14px 0 18px 0;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+  transition: all 0.25s ease;
+}
+
+.mk-voice-stage.is-active {
+  border: 2.5px solid #5eead4;
+  background: linear-gradient(180deg, #164e4a 0%, #0f292e 100%);
+  box-shadow: 0 0 0 6px rgba(45, 212, 191, 0.25), 0 16px 36px rgba(13, 148, 136, 0.35);
+  animation: mkPulseRing 1.7s infinite;
+}
+
+.mk-mic-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 15px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 0.92rem;
+  background: #14b8a6;
+  color: #042f2e;
+  animation: mkPulseRing 2.2s infinite;
+}
+
+.mk-voice-hint {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #99f6e4;
+}
+
+.mk-voice-title {
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: #ffffff;
+  margin-top: 12px;
+}
+
+.mk-voice-desc {
+  font-size: 0.96rem;
+  color: #e2e8f0;
+  margin-top: 4px;
+}
+
+.mk-wave-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  margin-top: 12px;
+}
+
+.mk-wave-bar {
+  width: 6px;
+  height: 28px;
+  border-radius: 999px;
+  background: #2dd4bf;
+  opacity: 0.45;
+}
+
+.mk-voice-stage.is-active .mk-wave-bar {
+  opacity: 1;
+  animation: mkWaveBounce 0.85s ease-in-out infinite;
+}
+
+.mk-voice-stage.is-active .mk-wave-bar:nth-child(2) { animation-delay: 0.12s; }
+.mk-voice-stage.is-active .mk-wave-bar:nth-child(3) { animation-delay: 0.24s; }
+.mk-voice-stage.is-active .mk-wave-bar:nth-child(4) { animation-delay: 0.36s; }
+.mk-voice-stage.is-active .mk-wave-bar:nth-child(5) { animation-delay: 0.48s; }

@@ -13,6 +13,12 @@ from ui.state import (
     transcribe_answer,
 )
 
+try:  # present once modules/asr.py has the garbage filter
+    from modules.asr import _looks_like_garbage
+except Exception:  # pragma: no cover
+    def _looks_like_garbage(text):
+        return False
+
 
 def render_confirm(context: dict) -> None:
     ext = st.session_state["extraction"]
@@ -22,9 +28,10 @@ def render_confirm(context: dict) -> None:
     st.divider()
     st.subheader("২. শনাক্ত লক্ষণ নিশ্চিত করুন")
     _render_method_notice(ext.get("extraction_method", "unknown"))
-    st.info(f"🗣️ {ext.get('transcript', '')}")
+    _render_understanding(ext)
 
     _render_chips(ext)
+    _render_added_by_keywords(ext)
     _render_extra_details(ext)
     _render_follow_up(ext, context)
 
@@ -37,13 +44,32 @@ def render_confirm(context: dict) -> None:
 def _render_method_notice(method: str) -> None:
     if method == "gemini":
         st.success("Gemini AI বিশ্লেষণ সম্পন্ন হয়েছে।")
+    elif method == "groq":
+        st.success("AI বিশ্লেষণ সম্পন্ন হয়েছে (বিকল্প সার্ভার)।")
     elif method == "keyword_fallback":
         st.warning(
-            "Gemini AI ব্যবহার করা যায়নি। প্রাথমিক keyword-based fallback ব্যবহার করা হয়েছে। "
+            "AI ব্যবহার করা যায়নি। প্রাথমিক keyword-based fallback ব্যবহার করা হয়েছে। "
             "এই ফলাফল নির্ভরযোগ্য ক্লিনিক্যাল মূল্যায়ন নয়।"
         )
     else:
         st.warning("লক্ষণ শনাক্তকরণ সম্পূর্ণ নির্ভরযোগ্য নয়। স্বাস্থ্যকর্মীর মাধ্যমে তথ্য যাচাই করুন।")
+
+
+def _render_understanding(ext: dict) -> None:
+    """What was heard, and what the app understood in standard Bangla."""
+    heard = (ext.get("heard") or ext.get("transcript") or "").strip()
+    standard = (ext.get("standard_bangla") or "").strip()
+
+    if heard and _looks_like_garbage(heard):
+        st.warning(
+            "কথাটি পরিষ্কার লেখায় রূপান্তর করা যায়নি। নিচ থেকে লক্ষণ হাতে বেছে নিন "
+            "অথবা আরেকবার, একটু বেশি সময় ধরে স্পষ্ট করে বলুন।"
+        )
+    elif heard:
+        st.info(f"🗣️ আপনি যা বলেছেন: {heard}")
+
+    if standard:
+        st.success(f"✅ আমরা যা বুঝেছি (প্রমিত বাংলায়): {standard}")
 
 
 def _render_chips(ext: dict) -> None:
@@ -62,6 +88,15 @@ def _render_chips(ext: dict) -> None:
     if denied:
         st.caption("নেই বলে নিশ্চিত: " + ", ".join(denied))
     st.caption("AI ভুল বুঝতে পারে। চিপ বাছাই না থাকা মানে লক্ষণটি নেই—এমন নয়।")
+
+
+def _render_added_by_keywords(ext: dict) -> None:
+    added = [SYMPTOM_LABELS[f] for f in ext.get("keyword_overrides") or [] if f in SYMPTOM_LABELS]
+    if added:
+        st.caption(
+            "🛡️ নিরাপত্তার জন্য যোগ করা হয়েছে (কথায় এই শব্দ পাওয়া গেছে): " + ", ".join(added)
+            + "। ভুল হলে চিপ থেকে বাদ দিন।"
+        )
 
 
 def _render_extra_details(ext: dict) -> None:

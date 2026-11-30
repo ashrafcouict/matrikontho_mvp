@@ -4,11 +4,13 @@ import re
 import time
 import unicodedata
 
+import requests
 import streamlit as st
 from google import genai
+from google.genai import types
 from google.genai.errors import APIError
 
-from modules.asr import GEMINI_MODEL_HARDCODED
+from modules.asr import GEMINI_MODEL_HARDCODED, MIME_BY_EXT
 
 SYMPTOM_FIELDS = [
     "bleeding",
@@ -23,6 +25,9 @@ SYMPTOM_FIELDS = [
     "water_breaking",
 ]
 
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+
 # Bangla negates after the symptom ("রক্তপাত নেই"); English before it ("no bleeding").
 NEGATION_MARKERS_AFTER = [
     "নেই",
@@ -35,6 +40,10 @@ NEGATION_MARKERS_AFTER = [
     "হয় নি",
     "দেখি না",
     "দেখছি না",
+    # bleeding-specific denials (added)
+    "পড়ে না",
+    "পড়তেছে না",
+    "যাইতেছে না",
 ]
 NEGATION_MARKERS_BEFORE = [
     "no ",
@@ -84,21 +93,31 @@ def _normalize(text):
     return re.sub(r"\s+", " ", text)
 
 
-def _get_api_settings():
+def _secret(name, default=""):
+    """st.secrets first, then the environment."""
     try:
-        api_key = st.secrets.get("GEMINI_API_KEY", "")
-        model_name = st.secrets.get(
-            "GEMINI_MODEL",
-            "gemini-3.8-flash",
-        )
+        value = st.secrets.get(name, "")
+        if value:
+            return str(value).strip()
     except Exception:
-        api_key = os.getenv("GEMINI_API_KEY", "")
-        model_name = os.getenv(
-            "GEMINI_MODEL",
-            "gemini-3.8-flash",
-        )
+        pass
+    return (os.getenv(name, default) or "").strip()
 
-    return (api_key or os.getenv("GEMINI_API_KEY", "")).strip(), GEMINI_MODEL_HARDCODED or model_name
+
+def _get_api_settings():
+    api_key = _secret("GEMINI_API_KEY")
+    # EXTRACT_GEMINI_MODEL lets you use a stronger model for dialect
+    # understanding without touching the ASR model.
+    model_name = (
+        _secret("EXTRACT_GEMINI_MODEL")
+        or GEMINI_MODEL_HARDCODED
+        or _secret("GEMINI_MODEL", "gemini-3.8-flash")
+    )
+    return api_key, model_name
+
+
+def _get_groq_settings():
+    return _secret("GROQ_API_KEY"), _secret("GROQ_LLM_MODEL") or GROQ_DEFAULT_MODEL
 
 
 def _empty_extraction(transcript, method="fallback"):
@@ -134,7 +153,7 @@ def _parse_json(text):
     except json.JSONDecodeError:
         start = cleaned.find("{")
         if start == -1:
-            raise ValueError("Gemini did not return valid JSON.")
+            raise ValueError("Model did not return valid JSON.")
         decoder = json.JSONDecoder()
         parsed, _ = decoder.raw_decode(cleaned[start:])
 
@@ -197,6 +216,116 @@ def _is_negated_at(text, start, end, other_spans):
     return bool(_NEGATION_BEFORE_RE.search(text, before_start, start))
 
 
+# Keyword net. A match is only a signal for further assessment, not a diagnosis.
+# Entries marked "dialect" were added for regional speech: have a native speaker
+# (or a dialect dataset) confirm them before relying on them.
+_SYMPTOM_PATTERNS = {
+    "bleeding": [
+        "রক্তপাত",
+        "রক্তক্ষরণ",
+        "রক্ত যাচ্ছে",
+        "রক্ত পড়ছে",
+        "রক্ত পড়ে",
+        "রক্ত পড়তেছে",  # dialect
+        "রক্ত যাইতেছে",  # dialect
+        "রক্ত ঝরছে",
+        "রক্ত বের হচ্ছে",
+        "ব্লিডিং",
+        "bleeding",
+        "blood",
+    ],
+    # Severity words are kept: a plain "মাথাব্যথা" is not a red flag.
+    "severe_headache": [
+        "তীব্র মাথাব্যথা",
+        "প্রচণ্ড মাথাব্যথা",
+        "প্রচন্ড মাথাব্যথা",
+        "খুব মাথাব্যথা",
+        "মাথাব্যথা খুব",
+        "মাথাব্যথা প্রচণ্ড",
+        "মাথাব্যথা প্রচন্ড",
+        "অনেক মাথাব্যথা",
+        "মাথা খুব ব্যথা",
+        "অনেক মাথা ব্যথা",
+        "মাথা প্রচণ্ড ব্যথা",
+        "মাথা প্রচন্ড ব্যথা",
+        "তীব্র মাথা ব্যথা",
+        "প্রচণ্ড মাথা ব্যথা",
+        "প্রচন্ড মাথা ব্যথা",
+        "খুব মাথা ব্যথা",
+    ],
+    "blurred_vision": [
+        "ঝাপসা",
+        "চোখে ঝাপসা",
+        "চোখে কম দেখি",
+        "চোখে অন্ধকার",
+        "চোখে আন্ধার",  # dialect
+        "চোখে দেখতে পাচ্ছি না",
+        "চোখে কিছু দেখতে পাচ্ছি না",
+    ],
+    "swelling_face_hands": [
+        "মুখ ফুলে",
+        "হাত ফুলে",
+        "হঠাৎ ফুলে",
+        "মুখ ও হাত ফুলে",
+        "মুখ ফোলা",
+        "হাত ফোলা",
+        "মুখ ফুলছে",
+        "হাত ফুলছে",
+        "মুখ ফুইলা",  # dialect
+        "হাত ফুইলা",  # dialect
+    ],
+    "severe_abdominal_pain": [
+        "তীব্র পেট ব্যথা",
+        "প্রচণ্ড পেট ব্যথা",
+        "প্রচন্ড পেট ব্যথা",
+        "পেটে অনেক ব্যথা",
+        "পেটে প্রচণ্ড ব্যথা",
+        "পেটে প্রচন্ড ব্যথা",
+        "পেটে তীব্র ব্যথা",
+    ],
+    "fever": [
+        "জ্বর",
+        "অনেক জ্বর",
+    ],
+    "difficulty_breathing": [
+        "শ্বাসকষ্ট",
+        "শ্বাস কষ্ট",
+        "শ্বাস নিতে কষ্ট",
+        "দম নিতে কষ্ট",
+        "শ্বাস নিতে পারছি না",
+        "দম নিতে পারছি না",
+    ],
+    "convulsions": [
+        "খিঁচুনি",
+        "খিচুনি",
+        "fit হয়েছে",
+        "fit হচ্ছে",
+        "ফিট হয়েছে",
+        "ফিট হচ্ছে",
+    ],
+    "reduced_fetal_movement": [
+        "বাচ্চা নড়ছে না",
+        "বাচ্চা কম নড়ছে",
+        "বাচ্চার নড়াচড়া কম",
+        "নড়াচড়া করছে না",
+        "নড়াচড়া করে না",
+        "নড়াচড়া বন্ধ",
+        "বাচ্চা নড়ে না",
+        "বাচ্চা নড়ে নাই",  # dialect
+        "বাচ্চা নড়তেছে না",  # dialect
+    ],
+    "water_breaking": [
+        "পানি ভেঙে",
+        "পানি ভেঙ্গে",
+        "পানি ভাঙছে",
+        "পানি পড়ছে",
+        "পানি বের হচ্ছে",
+        "গর্ভের পানি",
+        "পানি ভাইঙ্গা",  # dialect
+    ],
+}
+
+
 def _fallback_extraction(transcript):
     """
     Conservative keyword fallback.
@@ -207,98 +336,6 @@ def _fallback_extraction(transcript):
     # Blank out (same length, so positions stay put) phrases like "blood test".
     text = _BENIGN_PHRASES_RE.sub(lambda m: " " * len(m.group()), text)
 
-    patterns = {
-        "bleeding": [
-            "রক্তপাত",
-            "রক্ত যাচ্ছে",
-            "রক্ত পড়ছে",
-            "রক্ত পড়ছে",
-            "রক্ত ঝরছে",
-            "রক্ত বের হচ্ছে",
-            "ব্লিডিং",
-            "bleeding",
-            "blood",
-        ],
-        # Severity words are kept: a plain "মাথাব্যথা" is not a red flag.
-        "severe_headache": [
-            "তীব্র মাথাব্যথা",
-            "প্রচণ্ড মাথাব্যথা",
-            "প্রচন্ড মাথাব্যথা",
-            "খুব মাথাব্যথা",
-            "মাথাব্যথা খুব",
-            "মাথাব্যথা প্রচণ্ড",
-            "মাথাব্যথা প্রচন্ড",
-            "অনেক মাথাব্যথা",
-            "মাথা খুব ব্যথা",
-            "অনেক মাথা ব্যথা",
-            "মাথা প্রচণ্ড ব্যথা",
-            "মাথা প্রচন্ড ব্যথা",
-        ],
-        "blurred_vision": [
-            "ঝাপসা",
-            "চোখে ঝাপসা",
-            "চোখে কম দেখি",
-            "চোখে অন্ধকার",
-            "চোখে দেখতে পাচ্ছি না",
-            "চোখে কিছু দেখতে পাচ্ছি না",
-        ],
-        "swelling_face_hands": [
-            "মুখ ফুলে",
-            "হাত ফুলে",
-            "হঠাৎ ফুলে",
-            "মুখ ও হাত ফুলে",
-            "মুখ ফোলা",
-            "হাত ফোলা",
-        ],
-        "severe_abdominal_pain": [
-            "তীব্র পেট ব্যথা",
-            "প্রচণ্ড পেট ব্যথা",
-            "প্রচন্ড পেট ব্যথা",
-            "পেটে অনেক ব্যথা",
-            "পেটে প্রচণ্ড ব্যথা",
-            "পেটে প্রচন্ড ব্যথা",
-            "পেটে তীব্র ব্যথা",
-        ],
-        "fever": [
-            "জ্বর",
-            "অনেক জ্বর",
-        ],
-        "difficulty_breathing": [
-            "শ্বাসকষ্ট",
-            "শ্বাস নিতে কষ্ট",
-            "দম নিতে কষ্ট",
-            "শ্বাস নিতে পারছি না",
-            "দম নিতে পারছি না",
-        ],
-        "convulsions": [
-            "খিঁচুনি",
-            "খিচুনি",
-            "fit হয়েছে",
-            "fit হচ্ছে",
-            "ফিট হয়েছে",
-            "ফিট হচ্ছে",
-        ],
-        "reduced_fetal_movement": [
-            "বাচ্চা নড়ছে না",
-            "বাচ্চা নড়ছে না",
-            "বাচ্চা কম নড়ছে",
-            "বাচ্চা কম নড়ছে",
-            "বাচ্চার নড়াচড়া কম",
-            "বাচ্চার নড়াচড়া কম",
-            "নড়াচড়া করছে না",
-            "নড়াচড়া বন্ধ",
-            "বাচ্চা নড়ে না",
-        ],
-        "water_breaking": [
-            "পানি ভেঙে",
-            "পানি ভেঙ্গে",
-            "পানি ভাঙছে",
-            "পানি পড়ছে",
-            "পানি বের হচ্ছে",
-            "গর্ভের পানি",
-        ],
-    }
-
     result = _empty_extraction(transcript, method="keyword_fallback")
     found = []
 
@@ -308,7 +345,7 @@ def _fallback_extraction(transcript):
             for keyword in dict.fromkeys(_normalize(k) for k in keywords)
             for span in _find_spans(text, keyword)
         ]
-        for symptom, keywords in patterns.items()
+        for symptom, keywords in _SYMPTOM_PATTERNS.items()
     }
 
     for symptom, own_spans in spans.items():
@@ -350,46 +387,7 @@ def _format_context_block(context):
     return f"Context: pregnancy_status={status}, gestational_weeks={weeks_text}"
 
 
-def extract_symptoms(transcript, context=None):
-    """
-    Extract symptom information from a Bangla transcript.
-
-    Returns a structured dictionary. If the API is unavailable,
-    returns conservative fallback data.
-    """
-    transcript = (transcript or "").strip()
-
-    if len(transcript) < 3:
-        return _empty_extraction(transcript)
-
-    api_key, model_name = _get_api_settings()
-
-    if not api_key:
-        return _fallback_extraction(transcript)
-
-    context_line = _format_context_block(context)
-
-    prompt = f"""
-তুমি মাতৃকণ্ঠ নামের একটি maternal-health screening support system-এর
-symptom extraction component।
-
-কাজ:
-ব্যবহারকারীর বাংলা বক্তব্য থেকে কেবল স্পষ্টভাবে বলা লক্ষণগুলো শনাক্ত করো।
-কোনো রোগ নির্ণয় করবে না। কোনো তথ্য অনুমান করবে না।
-কোনো লক্ষণ উল্লেখ না থাকলে সেটিকে false লিখবে না; null লিখবে।
-লক্ষণটি স্পষ্টভাবে অস্বীকার করলে false লিখবে।
-অস্পষ্ট হলে null লিখবে।
-
-বক্তব্যটি আঞ্চলিক ভাষায় (যেমন চট্টগ্রাম বা সিলেটের ভাষা) হতে পারে এবং
-স্বয়ংক্রিয় ট্রান্সক্রিপশনের ভুল বা ল্যাটিন অক্ষর থাকতে পারে। অর্থ বুঝে লক্ষণ শনাক্ত করো,
-তবে যা বলা হয়নি তা যোগ করবে না। "না"/"নাই" জাতীয় অস্বীকৃতি অবশ্যই বজায় রাখবে।
-"standard_bangla"-তে বক্তব্যটি হুবহু অর্থে প্রমিত বাংলায় লিখবে; যে শব্দ বোঝা যায় না সেখানে [?] লিখবে।
-
-শুধু valid JSON দেবে। কোনো Markdown বা অতিরিক্ত ব্যাখ্যা দেবে না।
-
-JSON schema:
-{{
-  "standard_bangla": "",
+_SCHEMA_BODY = """  "standard_bangla": "",
   "symptoms": [],
   "bleeding": null,
   "severe_headache": null,
@@ -404,105 +402,241 @@ JSON schema:
   "other_symptoms": [],
   "duration": null,
   "severity": null,
-  "notes": ""
-}}
+  "notes": \"\""""
+
+_PROMPT_TEMPLATE = """
+তুমি মাতৃকণ্ঠ নামের একটি maternal-health screening support system-এর
+symptom extraction component।
+
+কাজ:
+ব্যবহারকারীর বাংলা বক্তব্য থেকে কেবল স্পষ্টভাবে বলা লক্ষণগুলো শনাক্ত করো।
+কোনো রোগ নির্ণয় করবে না। কোনো তথ্য অনুমান করবে না।
+কোনো লক্ষণ উল্লেখ না থাকলে সেটিকে false লিখবে না; null লিখবে।
+লক্ষণটি স্পষ্টভাবে অস্বীকার করলে false লিখবে।
+অস্পষ্ট হলে null লিখবে।
+
+বক্তব্যটি আঞ্চলিক ভাষায় (যেমন চট্টগ্রাম, সিলেট, নোয়াখালী, বরিশাল, রংপুরের ভাষা) হতে পারে এবং
+স্বয়ংক্রিয় ট্রান্সক্রিপশনের ভুল বা ল্যাটিন অক্ষর থাকতে পারে। অর্থ বুঝে লক্ষণ শনাক্ত করো,
+তবে যা বলা হয়নি তা যোগ করবে না। "না"/"নাই" জাতীয় অস্বীকৃতি অবশ্যই বজায় রাখবে।
+"standard_bangla"-তে বক্তব্যটি হুবহু অর্থে প্রমিত বাংলায় লিখবে; যে শব্দ বোঝা যায় না সেখানে [?] লিখবে।
+__AUDIO_NOTE__
+শুধু valid JSON দেবে। কোনো Markdown বা অতিরিক্ত ব্যাখ্যা দেবে না।
+
+JSON schema:
+{
+__SCHEMA__
+}
 
 Boolean fields must be true, false, or null.
 symptoms and other_symptoms must be arrays of strings.
 Do not add keys outside this schema.
 
-{context_line}
-User statement:
-{transcript}
+__CONTEXT__
+__STATEMENT__
 """
 
-    try:
-        client = genai.Client(api_key=api_key)
+_AUDIO_NOTE = (
+    "\nব্যবহারকারীর কথা অডিও আকারে সংযুক্ত আছে। অডিও শুনে সরাসরি অর্থ বোঝো। "
+    "নিচের যন্ত্রলিখিত লেখাটি ভুল হতে পারে, অডিওকে প্রাধান্য দাও। "
+    "অডিওতে কোনো বোধগম্য কথা না থাকলে সব লক্ষণ null রাখবে এবং কিছু বানাবে না। "
+    '"heard"-তে অডিওতে যা শুনেছ তা বাংলা লিপিতে, যেভাবে বলা হয়েছে সেভাবে লিখবে।\n'
+)
 
-        response = None
-        last_error = None
 
-        for attempt in range(3):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                )
-                break
-            except APIError as exc:
-                last_error = exc
-                status = str(getattr(exc, "code", ""))
+def _build_prompt(transcript, context_line, audio_mode=False):
+    if audio_mode:
+        schema = '  "heard": "",\n' + _SCHEMA_BODY
+        statement = (
+            "User statement: (attached audio)\n"
+            f"Rough machine transcript (may be wrong): {transcript or 'নেই'}"
+        )
+        audio_note = _AUDIO_NOTE
+    else:
+        schema = _SCHEMA_BODY
+        statement = f"User statement:\n{transcript}"
+        audio_note = ""
+    return (
+        _PROMPT_TEMPLATE.replace("__AUDIO_NOTE__", audio_note)
+        .replace("__SCHEMA__", schema)
+        .replace("__CONTEXT__", context_line)
+        .replace("__STATEMENT__", statement)
+    )
 
-                if status not in {"429", "500", "502", "503", "504"}:
-                    raise
 
-                if attempt == 2:
-                    raise
+def _call_gemini(prompt, api_key, model_name, audio=None):
+    """One Gemini call (text, or audio + prompt) with retries. Returns raw text."""
+    client = genai.Client(api_key=api_key)
+    config = types.GenerateContentConfig(
+        temperature=0,
+        response_mime_type="application/json",
+    )
 
-                time.sleep(2 ** (attempt + 1))
+    if audio:
+        payload, suffix = audio
+        mime = MIME_BY_EXT.get((suffix or ".wav").lower(), "audio/wav")
+        contents = [types.Part.from_bytes(data=payload, mime_type=mime), prompt]
+    else:
+        contents = prompt
 
-        if response is None:
-            raise last_error or RuntimeError("No response from Gemini.")
+    response = None
+    last_error = None
 
-        raw_text = getattr(response, "text", None)
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+            break
+        except APIError as exc:
+            last_error = exc
+            status = str(getattr(exc, "code", ""))
 
-        if not raw_text:
-            raise ValueError("Gemini returned an empty response.")
+            if status not in {"429", "500", "502", "503", "504"}:
+                raise
 
-        data = _parse_json(raw_text)
+            if attempt == 2:
+                raise
 
-        result = _empty_extraction(transcript, method="gemini")
-        result["extraction_success"] = True
-        result["needs_clarification"] = False
+            time.sleep(2 ** (attempt + 1))
 
-        detected_flags = []
-        for field in SYMPTOM_FIELDS:
-            value = data.get(field)
-            if value not in (True, False, None):
-                value = None
-            result[field] = value
-            if value is True:
-                detected_flags.append(field)
+    if response is None:
+        raise last_error or RuntimeError("No response from Gemini.")
 
-        # Safety net: a parseable but wrong reply ("true" as a string, a
-        # renamed key, {}, or a plain miss) must not downgrade an emergency
-        # the keywords clearly see. Keywords can only add flags, never remove.
-        # Also scan Gemini's standard-Bangla rewrite, so dialect speech still
-        # reaches the (standard-spelling) keyword net.
-        standard = data.get("standard_bangla")
-        standard = standard.strip() if isinstance(standard, str) else ""
-        result["standard_bangla"] = standard
-        keyword_hits = _fallback_extraction(transcript)
-        standard_hits = _fallback_extraction(standard) if standard else {}
-        keyword_overrides = []
-        for field in SYMPTOM_FIELDS:
-            hit = keyword_hits[field] is True or standard_hits.get(field) is True
-            if hit and result[field] is not True:
-                result[field] = True
-                detected_flags.append(field)
-                keyword_overrides.append(field)
-        result["keyword_overrides"] = keyword_overrides
+    raw_text = getattr(response, "text", None)
+    if not raw_text:
+        raise ValueError("Gemini returned an empty response.")
+    return raw_text
 
-        raw_symptoms = _sanitize_str_list(data.get("symptoms"))
-        merged_symptoms = list(detected_flags)
-        for item in raw_symptoms:
-            if item not in merged_symptoms:
-                merged_symptoms.append(item)
 
-        result["symptoms"] = merged_symptoms
-        result["other_symptoms"] = _sanitize_str_list(data.get("other_symptoms"))
+def _call_groq(prompt, api_key, model_name):
+    """Text-only fallback LLM (free tier). Returns raw text."""
+    response = requests.post(
+        GROQ_CHAT_URL,
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "model": model_name,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": prompt}],
+        },
+        timeout=60,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Groq HTTP {response.status_code}")
+    content = response.json()["choices"][0]["message"]["content"]
+    if not content:
+        raise ValueError("Groq returned an empty response.")
+    return content
 
-        duration = data.get("duration")
-        result["duration"] = duration.strip() if isinstance(duration, str) and duration.strip() else None
 
-        severity = data.get("severity")
-        result["severity"] = severity.strip() if isinstance(severity, str) and severity.strip() else None
+def _result_from_data(data, transcript, method):
+    """Turn a parsed model reply into the extraction dict (same shape as before)."""
+    result = _empty_extraction(transcript, method=method)
+    result["extraction_success"] = True
+    result["needs_clarification"] = False
 
-        notes = data.get("notes")
-        result["notes"] = notes.strip() if isinstance(notes, str) else ""
+    detected_flags = []
+    for field in SYMPTOM_FIELDS:
+        value = data.get(field)
+        if value not in (True, False, None):
+            value = None
+        result[field] = value
+        if value is True:
+            detected_flags.append(field)
 
-        return result
+    # Safety net: a parseable but wrong reply ("true" as a string, a
+    # renamed key, {}, or a plain miss) must not downgrade an emergency
+    # the keywords clearly see. Keywords can only add flags, never remove.
+    # Also scan the model's standard-Bangla rewrite (and, for audio, what it
+    # heard), so dialect speech still reaches the keyword net.
+    standard = data.get("standard_bangla")
+    standard = standard.strip() if isinstance(standard, str) else ""
+    result["standard_bangla"] = standard
 
-    except Exception:
-        # Do not expose API keys or raw provider errors to the user.
+    heard = data.get("heard")
+    heard = heard.strip() if isinstance(heard, str) else ""
+    if heard:
+        result["heard"] = heard
+
+    keyword_hits = _fallback_extraction(transcript)
+    standard_hits = _fallback_extraction(standard) if standard else {}
+    heard_hits = _fallback_extraction(heard) if heard else {}
+    keyword_overrides = []
+    for field in SYMPTOM_FIELDS:
+        hit = (
+            keyword_hits[field] is True
+            or standard_hits.get(field) is True
+            or heard_hits.get(field) is True
+        )
+        if hit and result[field] is not True:
+            result[field] = True
+            detected_flags.append(field)
+            keyword_overrides.append(field)
+    result["keyword_overrides"] = keyword_overrides
+
+    raw_symptoms = _sanitize_str_list(data.get("symptoms"))
+    merged_symptoms = list(detected_flags)
+    for item in raw_symptoms:
+        if item not in merged_symptoms:
+            merged_symptoms.append(item)
+
+    result["symptoms"] = merged_symptoms
+    result["other_symptoms"] = _sanitize_str_list(data.get("other_symptoms"))
+
+    duration = data.get("duration")
+    result["duration"] = duration.strip() if isinstance(duration, str) and duration.strip() else None
+
+    severity = data.get("severity")
+    result["severity"] = severity.strip() if isinstance(severity, str) and severity.strip() else None
+
+    notes = data.get("notes")
+    result["notes"] = notes.strip() if isinstance(notes, str) else ""
+
+    return result
+
+
+def extract_symptoms(transcript, context=None, audio=None):
+    """
+    Extract symptom information from a Bangla transcript.
+
+    audio (optional): (audio_bytes, ".wav") of the original recording. When
+    given, Gemini listens to the audio itself, so a wrong/garbled transcript
+    does not lose the meaning (dialect speech).
+
+    Order: Gemini -> Groq (text) -> keyword fallback. Returns a structured
+    dictionary; the method used is in result["extraction_method"].
+    """
+    transcript = (transcript or "").strip()
+    has_audio = bool(audio and audio[0])
+
+    if len(transcript) < 3 and not has_audio:
+        return _empty_extraction(transcript)
+
+    api_key, model_name = _get_api_settings()
+    groq_key, groq_model = _get_groq_settings()
+
+    if not api_key and not groq_key:
         return _fallback_extraction(transcript)
+
+    context_line = _format_context_block(context)
+
+    if api_key:
+        try:
+            prompt = _build_prompt(transcript, context_line, audio_mode=has_audio)
+            raw = _call_gemini(prompt, api_key, model_name, audio if has_audio else None)
+            return _result_from_data(_parse_json(raw), transcript, "gemini")
+        except Exception:
+            # Do not expose API keys or raw provider errors to the user.
+            pass
+
+    if groq_key and len(transcript) >= 3:
+        try:
+            prompt = _build_prompt(transcript, context_line, audio_mode=False)
+            raw = _call_groq(prompt, groq_key, groq_model)
+            return _result_from_data(_parse_json(raw), transcript, "groq")
+        except Exception:
+            pass
+
+    return _fallback_extraction(transcript)

@@ -11,6 +11,8 @@ def _defaults():
     return {
         "transcript": "",
         "transcript_box": "",
+        "asr_text": "",  # what speech-to-text produced for the last recording
+        "asr_audio_hash": None,  # which recording that text belongs to
         "extraction": None,
         "result": None,
         "assessment_saved": False,

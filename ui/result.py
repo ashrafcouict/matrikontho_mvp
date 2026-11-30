@@ -5,7 +5,28 @@ from html import escape
 import streamlit as st
 
 from modules.advice_generator import advice_for
-from ui.constants import DISCLAIMER, RISK_STYLE
+from ui.constants import DISCLAIMER, RISK_STYLE, SYMPTOM_LABELS
+
+
+def _render_basis() -> None:
+    """One glance: what she said -> what we understood -> which symptoms were used."""
+    ext = st.session_state.get("extraction") or {}
+    heard = (ext.get("heard") or ext.get("transcript") or "").strip()
+    standard = (ext.get("standard_bangla") or "").strip()
+    used = [SYMPTOM_LABELS[f] for f in SYMPTOM_LABELS if ext.get(f) is True]
+
+    if not (heard or standard or used):
+        return
+
+    with st.expander("ফলাফলের ভিত্তি: আপনি যা বলেছেন → আমরা যা বুঝেছি", expanded=True):
+        if heard:
+            st.markdown(f"**🗣️ আপনি বলেছেন:** {escape(heard)}")
+        if standard:
+            st.markdown(f"**✅ প্রমিত বাংলায় বুঝেছি:** {escape(standard)}")
+        if used:
+            st.markdown("**🩺 মূল্যায়নে ধরা লক্ষণ:** " + ", ".join(used))
+        else:
+            st.markdown("**🩺 মূল্যায়নে ধরা লক্ষণ:** কোনো সতর্কতামূলক লক্ষণ বাছা হয়নি")
 
 
 def render_result() -> list:
@@ -14,6 +35,8 @@ def render_result() -> list:
 
     st.divider()
     st.subheader("৩. মূল্যায়নের ফলাফল")
+
+    _render_basis()
 
     level = res.get("risk_level", "UNKNOWN")
     css, icon, label, action = RISK_STYLE.get(level, RISK_STYLE["UNKNOWN"])

@@ -1,5 +1,6 @@
 import mimetypes
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
@@ -53,6 +54,62 @@ def _read_gemini_settings():
         model_name = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 
     return api_key, model_name or "gemini-3.8-flash"
+
+
+# ---------------------------------------------------------------------------
+# Groq: hosted Whisper large-v3 (free tier, fast). NEW engine.
+# Key comes from GROQ_API_KEY in .streamlit/secrets.toml, else the env var.
+# Override model with GROQ_STT_MODEL (e.g. whisper-large-v3-turbo is faster,
+# whisper-large-v3 is more accurate - default).
+# ---------------------------------------------------------------------------
+GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "").strip() or "whisper-large-v3"
+
+GROQ_PROMPT = (
+    "বাংলা ভাষায় একজন নারী তার শারীরিক সমস্যা, "
+    "গর্ভাবস্থার লক্ষণ এবং স্বাস্থ্যগত অবস্থা বর্ণনা করছেন।"
+)
+
+
+def _get_groq_key() -> str:
+    try:
+        if "GROQ_API_KEY" in st.secrets:
+            key = str(st.secrets["GROQ_API_KEY"] or "").strip()
+            if key:
+                return key
+    except Exception:
+        pass
+    return os.getenv("GROQ_API_KEY", "").strip()
+
+
+def _transcribe_with_groq(payload: bytes, suffix: str) -> tuple[str, str | None]:
+    api_key = _get_groq_key()
+    if not api_key:
+        return "", "GROQ_API_KEY পাওয়া যায়নি।"
+
+    mime_type = MIME_BY_EXT.get(suffix.lower()) or "audio/wav"
+    try:
+        response = requests.post(
+            GROQ_STT_URL,
+            headers={"Authorization": f"Bearer {api_key}"},
+            data={
+                "model": GROQ_STT_MODEL,
+                "language": "bn",
+                "temperature": "0",
+                "response_format": "json",
+                "prompt": GROQ_PROMPT,
+            },
+            files={"file": (f"audio{suffix}", payload, mime_type)},
+            timeout=60,
+        )
+        if response.status_code != 200:
+            return "", f"Groq অডিও ট্রান্সক্রিপশন ব্যর্থ হয়েছে: HTTP {response.status_code} {response.text[:300]}"
+        text = (response.json().get("text") or "").strip()
+        if not text:
+            return "", "Groq থেকে কোনো কথা শনাক্ত হয়নি।"
+        return text, None
+    except Exception as exc:
+        return "", f"Groq অডিও ট্রান্সক্রিপশন ব্যর্থ হয়েছে: {exc}"
 
 
 # ElevenLabs Scribe: fallback when Gemini is rate-limited / unavailable.
@@ -177,10 +234,9 @@ def _collect_whisper_transcript(model, temp_path: str, vad_filter: bool) -> str:
         "no_speech_threshold": 0.9,
         "log_prob_threshold": -2.5,
         "compression_ratio_threshold": 3.0,
-        "initial_prompt": (
-            "বাংলা ভাষায় একজন নারী তার শারীরিক সমস্যা, "
-            "গর্ভাবস্থার লক্ষণ এবং স্বাস্থ্যগত অবস্থা বর্ণনা করছেন।"
-        ),
+        "initial_prompt": GROQ_PROMPT,
+        "repetition_penalty": 1.3,
+        "no_repeat_ngram_size": 3,
     }
     if vad_filter:
         kwargs["vad_parameters"] = {
@@ -225,6 +281,22 @@ def _transcribe_with_whisper(payload: bytes, suffix: str) -> tuple[str, str | No
                 pass
 
 
+def _looks_like_garbage(text: str) -> bool:
+    """True for repetition loops / broken output (e.g. "নেনেনেনেনে...", "\ufffd")."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    if "\ufffd" in t:
+        return True
+    compact = re.sub(r"\s+", "", t)
+    if len(compact) >= 12:
+        if re.search(r"(.{1,4}?)\1{5,}", compact):
+            return True
+        if len(set(compact)) / len(compact) < 0.15:
+            return True
+    return False
+
+
 def _ok(text, engine, model, payload, suffix, earlier_errors):
     """Success result + debug info so the dev panel can show which ASR engine ran."""
     return {
@@ -244,16 +316,18 @@ def _ok(text, engine, model, payload, suffix, earlier_errors):
     }
 
 
-DEFAULT_ENGINE_ORDER = ("elevenlabs", "gemini", "whisper")
+# Groq first: free, fast, Whisper large-v3. Then the previous chain.
+DEFAULT_ENGINE_ORDER = ("groq", "elevenlabs", "gemini", "whisper")
 _ENGINES = set(DEFAULT_ENGINE_ORDER)
 
 
 def _engine_order() -> list[str]:
     """Engines to try, in order.
 
-    ASR_BACKEND=elevenlabs|gemini|whisper pins one engine (whisper keeps the old
-    Gemini last-resort). ASR_BACKEND=auto (default) uses ASR_ORDER, a comma list
-    such as "gemini,elevenlabs,whisper"; default is ElevenLabs, Gemini, Whisper.
+    ASR_BACKEND=groq|elevenlabs|gemini|whisper pins one engine (whisper keeps the
+    old Gemini last-resort). ASR_BACKEND=auto (default) uses ASR_ORDER, a comma
+    list such as "gemini,groq,whisper"; default is Groq, ElevenLabs, Gemini,
+    Whisper.
     """
     backend = os.getenv("ASR_BACKEND", "auto").strip().lower()
     if backend in _ENGINES:
@@ -269,8 +343,8 @@ def _engine_order() -> list[str]:
 
 def transcribe_audio(audio_file):
     """
-    Transcribe audio, trying engines in _engine_order() (default: ElevenLabs
-    Scribe, then Gemini, then local faster-whisper).
+    Transcribe audio, trying engines in _engine_order() (default: Groq Whisper
+    large-v3, then ElevenLabs Scribe, then Gemini, then local faster-whisper).
     """
     if audio_file is None or not callable(getattr(audio_file, "read", None)):
         return {
@@ -300,7 +374,10 @@ def transcribe_audio(audio_file):
     errors = []
 
     for engine in _engine_order():
-        if engine == "gemini" and api_key:
+        if engine == "groq" and _get_groq_key():
+            text, err = _transcribe_with_groq(payload, suffix)
+            model = GROQ_STT_MODEL
+        elif engine == "gemini" and api_key:
             text, err = _transcribe_with_gemini(payload, suffix)
             model = gemini_model
         elif engine == "elevenlabs" and _get_elevenlabs_key():
@@ -310,6 +387,9 @@ def transcribe_audio(audio_file):
             text, err = _transcribe_with_whisper(payload, suffix)
             model = os.getenv("WHISPER_MODEL", "small").strip() or "small"
         else:
+            continue
+        if text and _looks_like_garbage(text):
+            errors.append(f"{engine}: অর্থহীন/পুনরাবৃত্ত আউটপুট বাতিল করা হয়েছে।")
             continue
         if text:
             return _ok(text, engine, model, payload, suffix, errors)
